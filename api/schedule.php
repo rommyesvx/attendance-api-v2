@@ -38,11 +38,11 @@ try {
         FROM master_shift_user msu
         INNER JOIN master_shift ms ON msu.shift_id = ms.shift_id
         WHERE msu.user_id = ?
-          AND msu.shiftuser_active = '1'
+          AND (msu.shiftuser_active = '1' OR msu.shiftuser_active = '' OR msu.shiftuser_active IS NULL)
           AND ms.shift_active = '1'
           AND (msu.shiftuser_dari IS NULL OR msu.shiftuser_dari <= ?)
           AND (msu.shiftuser_sampai IS NULL OR msu.shiftuser_sampai >= ?)
-        ORDER BY msu.shiftuser_dari DESC, msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
+        ORDER BY (msu.shiftuser_active = '1') DESC, msu.shiftuser_dari DESC, msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
     ");
     $stmt->execute([$user['user_id'], $lastDateOfMonth, $firstDateOfMonth]);
     $shiftAssignments = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -79,11 +79,14 @@ try {
         }
 
         $normalized  = normalizeMasterShiftRecord($matchedAssignment, $sDate);
+        if (!$normalized) {
+            continue;
+        }
         $dayEnglish  = date('l', strtotime($sDate));
         $rawIn       = $normalized['clock_in_target'] ?? null;
         $rawOut      = $normalized['clock_out_target'] ?? null;
         $rowTipeShift = $normalized['tipe_shift'] ?? null;
-        $isOvernight = !empty($normalized['is_overnight']) || ($rowTipeShift === 'malam');
+        $isOvernight = !empty($normalized['is_overnight']) || ($rowTipeShift === 'malam') || ($rowTipeShift === 'piket_24');
 
         $endDate = $sDate;
         if ($isOvernight) {
@@ -95,6 +98,7 @@ try {
             'id'                   => $normalized['id'],
             'shift_id'             => $normalized['shift_id'],
             'shift_name'           => $normalized['shift_name'],
+            'shift_code'           => $normalized['shift_code'] ?? null,
             'shift_type'           => $normalized['shift_type'],
             'tipe_shift'           => $rowTipeShift,
             'is_security'          => $isSecurity,

@@ -34,79 +34,11 @@ if (!empty($attendance['clock_out_time'])) {
     sendResponse(400, 'Anda sudah Clock Out (Pulang). Tidak bisa mengirim laporan patroli lagi.');
 }
 
-$activeShiftDate = $attendance['date'];
+// 2. Ambil dan Cocokkan Jadwal Shift Keamanan (master_shift + fallback berbasis waktu Clock In aktual)
+$patrolWindow = resolvePatrolShiftWindow($pdo, $user['user_id'], $attendance, $nowTs);
+$activeShiftDate = $patrolWindow['active_shift_date'] ?? $attendance['date'];
 
-// 2. Ambil dan Cocokkan Jadwal Shift Keamanan dari master_shift_user & master_shift
-$candidateDates = array_values(array_unique([$activeShiftDate, $today]));
-$shifts = [];
-
-foreach ($candidateDates as $cDate) {
-    $sRec = getUserScheduleRecord($pdo, $user['user_id'], $cDate);
-    if ($sRec) {
-        $shifts[] = $sRec;
-    }
-}
-
-$isWithinShift = false;
-$matchedShift = null;
-$hasDefinedShiftHours = false;
-
-foreach ($shifts as $shift) {
-    $shiftDate = $shift['schedule_date'] ?? $activeShiftDate;
-    $tipeShift = strtolower(trim((string)($shift['tipe_shift'] ?? '')));
-    $jamMasuk  = $shift['clock_in_target'] ?? null;
-    $jamPulang = $shift['clock_out_target'] ?? null;
-
-    // Jika jam_masuk atau jam_pulang di master_shift masih 00:00:00 (belum diisi), lewati ke fallback
-    if (!$jamMasuk || !$jamPulang) {
-        continue;
-    }
-
-    $hasDefinedShiftHours = true;
-    $startTs = strtotime("$shiftDate $jamMasuk");
-    $endTs   = strtotime("$shiftDate $jamPulang");
-
-    // Shift malam lintas hari (contoh: 19:00 -> 07:00 keesokan harinya)
-    if ($tipeShift === 'malam' || !empty($shift['is_overnight']) || $endTs <= $startTs) {
-        $endTs = strtotime("$shiftDate $jamPulang +1 day");
-    }
-
-    // Toleransi 30 menit sebelum jam masuk shift, dan ditutup tepat saat jam pulang shift berakhir
-    $batasBukaTs  = $startTs - (30 * 60);
-    $batasTutupTs = $endTs;
-
-    if ($nowTs >= $batasBukaTs && $nowTs <= $batasTutupTs) {
-        $isWithinShift = true;
-        $matchedShift = $shift;
-        $activeShiftDate = $shiftDate;
-        break;
-    }
-}
-
-if (!$hasDefinedShiftHours) {
-    // Jika jam pada master_shift masih kosong/00:00:00 (rumus rotasi belum diisi), tentukan berdasarkan waktu Clock In
-    $clockInTs = strtotime($attendance['clock_in_time']);
-    $clockInHour = (int)date('H', $clockInTs);
-    
-    // Shift Malam: Clock In antara 18:00 s/d 06:59
-    if ($clockInHour >= 18 || $clockInHour < 7) {
-        $startTs = strtotime("$activeShiftDate 19:00:00");
-        $endTs   = strtotime("$activeShiftDate 07:00:00 +1 day");
-    } else {
-        // Shift Pagi: 07:00 s/d 19:00
-        $startTs = strtotime("$activeShiftDate 07:00:00");
-        $endTs   = strtotime("$activeShiftDate 19:00:00");
-    }
-
-    $batasBukaTs  = $startTs - (30 * 60);
-    $batasTutupTs = $endTs;
-
-    if ($nowTs >= $batasBukaTs && $nowTs <= $batasTutupTs) {
-        $isWithinShift = true;
-    }
-}
-
-if (!$isWithinShift) {
+if (empty($patrolWindow['is_within_shift'])) {
     sendResponse(400, "Gagal Lapor! Saat ini Anda berada di luar jam shift dinas keamanan Anda.");
 }
 
@@ -117,19 +49,9 @@ if (!$office || !isPointWithinGeofence($userLat, $userLng, $office, 25.0)) {
 }
 
 
-$logStmt = $pdo->prepare("SELECT created_at FROM absensi_security_logs WHERE user_id = ? ORDER BY id DESC LIMIT 1");
-$logStmt->execute([$user['user_id']]);
-$lastLog = $logStmt->fetch();
-
-if ($lastLog) {
-    $lastTime = strtotime($lastLog['created_at']);
-    $currentUnixTime = time();
-    $selisihMenit = ($currentUnixTime - $lastTime) / 60;
-    
-    if ($selisihMenit < 45) {
-        $sisaWaktu = ceil(45 - $selisihMenit);
-        sendResponse(400, "Terlalu cepat! Patroli berikutnya bisa dilakukan dalam $sisaWaktu menit lagi.");
-    }
+$cooldownCheck = checkPatrolCooldown($pdo, $user['user_id'], $nowTs, 45);
+if (!$cooldownCheck['allowed']) {
+    sendResponse(400, $cooldownCheck['message']);
 }
 
 
@@ -169,26 +91,29 @@ if (isset($input['image']) && !empty($input['image'])) {
 
 
 try {
-    $insertStmt = $pdo->prepare("
-        INSERT INTO absensi_security_logs (user_id, attendance_id, created_at, latitude, longitude, note, image_path) 
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    ");
-
-    $note = isset($input['note']) ? $input['note'] : 'Patroli Rutin';
-
-    $insertStmt->execute([
-        $user['user_id'],
-        $attendance['id'],
-        $now,
-        $userLat,
-        $userLng,
-        $note,
-        $imagePath
+    $savedLog = persistPatrolLog($pdo, [
+        'user_id'          => $user['user_id'],
+        'attendance_id'    => $attendance['id'],
+        'created_at'       => $now,
+        'latitude'         => $userLat,
+        'longitude'        => $userLng,
+        'note'             => isset($input['note']) ? $input['note'] : 'Patroli Rutin',
+        'image_path'       => $imagePath,
+        'is_mock_location' => !empty($input['is_mock_location']),
+        'submitted_at'     => $input['submitted_at'] ?? null,
     ]);
 
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host = $_SERVER['HTTP_HOST'] ?? 'caraka-biroumumpbj.kemendikdasmen.go.id';
+    $scriptDir = isset($_SERVER['SCRIPT_NAME']) ? rtrim(dirname(dirname($_SERVER['SCRIPT_NAME'])), '/\\') : '';
+    $baseRootUrl = rtrim("{$scheme}://{$host}{$scriptDir}", '/');
+    $resolvedImageUrl = $imagePath ? ($baseRootUrl . '/' . ltrim($imagePath, './\\')) : null;
+
     sendResponse(200, 'Laporan Patroli Berhasil Disimpan', [
-        'time' => $now,
-        'image_url' => $imagePath ? "https://caraka-biroumumpbj.kemendikdasmen.go.id" . ltrim($imagePath, '../') : null
+        'time'             => $savedLog['time'],
+        'submitted_at'     => $savedLog['submitted_at'],
+        'is_mock_location' => $savedLog['is_mock_location'],
+        'image_url'        => $resolvedImageUrl
     ]);
 
 } catch (Exception $e) {

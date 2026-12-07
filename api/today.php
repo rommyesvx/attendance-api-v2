@@ -73,12 +73,14 @@ try {
         }
     }
 
-    $scheduleRecord = getUserScheduleRecord($pdo, $user['user_id'], $activeShiftDate);
+    $scheduleRecord = getUserScheduleRecord($pdo, $user['user_id'], $activeShiftDate, true);
     $userOffice     = getUserOffice($pdo, $user['user_id'], $user['office_id'] ?? null, $activeShiftDate);
 
-    $rawClockIn  = $scheduleRecord['clock_in_target'] ?? null;
-    $rawClockOut = $scheduleRecord['clock_out_target'] ?? null;
+    $isOffDay    = !empty($scheduleRecord['is_off']);
+    $rawClockIn  = $isOffDay ? null : ($scheduleRecord['clock_in_target'] ?? null);
+    $rawClockOut = $isOffDay ? null : ($scheduleRecord['clock_out_target'] ?? null);
     $tipeShift   = isset($scheduleRecord['tipe_shift']) ? strtolower(trim((string)$scheduleRecord['tipe_shift'])) : null;
+    $shiftCode   = $scheduleRecord['shift_code'] ?? null;
     $shiftId     = $scheduleRecord['shift_id'] ?? null;
     $shiftName   = $scheduleRecord['shift_name'] ?? null;
     $shiftType   = $scheduleRecord['shift_type'] ?? null;
@@ -91,17 +93,17 @@ try {
         return ($ts !== false) ? date('H:i', $ts) : $default;
     };
 
-    $hasSchedule  = ($scheduleRecord !== null);
-    $formattedIn  = $rawClockIn ? $formatTime($rawClockIn, '--:--') : ($hasSchedule ? '--:--' : ($isSecurity ? '--:--' : '07:30'));
-    $formattedOut = $rawClockOut ? $formatTime($rawClockOut, '--:--') : ($hasSchedule ? '--:--' : ($isSecurity ? '--:--' : '16:00'));
+    $hasSchedule  = ($scheduleRecord !== null && !$isOffDay);
+    $formattedIn  = $rawClockIn ? $formatTime($rawClockIn, '--:--') : (($hasSchedule || $isOffDay) ? '--:--' : ($isSecurity ? '--:--' : '07:30'));
+    $formattedOut = $rawClockOut ? $formatTime($rawClockOut, '--:--') : (($hasSchedule || $isOffDay) ? '--:--' : ($isSecurity ? '--:--' : '16:00'));
 
     $isActiveOvernightSession = ($activeAtt && $activeShiftDate < $today);
-    $isOvernight = !empty($scheduleRecord['is_overnight']) || ($tipeShift === 'malam') || $isActiveOvernightSession;
+    $isOvernight = !$isOffDay && (!empty($scheduleRecord['is_overnight']) || ($tipeShift === 'malam') || ($tipeShift === 'piket_24') || $isActiveOvernightSession);
     if ($isActiveOvernightSession && !$tipeShift) {
         $tipeShift = 'malam';
     }
     $endDate     = $isOvernight ? date('Y-m-d', strtotime("$activeShiftDate +1 day")) : $activeShiftDate;
-    $shiftStatus = 'no_shift';
+    $shiftStatus = $isOffDay ? 'off' : 'no_shift';
 
     if ($isActiveOvernightSession) {
         // Sesi shift malam dari kemarin masih aktif dan menunggu Clock Out hari ini
@@ -180,6 +182,7 @@ try {
             'id'                   => $sRow['id'] ?? null,
             'shift_id'             => $sRow['shift_id'] ?? null,
             'shift_name'           => $sRow['shift_name'] ?? null,
+            'shift_code'           => $sRow['shift_code'] ?? null,
             'shift_type'           => $sRow['shift_type'] ?? null,
             'tipe_shift'           => $sTipe,
             'is_security'          => $isSecurity,
@@ -204,8 +207,10 @@ try {
 
     $scheduleInfo = [
         'has_schedule'         => $hasSchedule,
+        'is_off_day'           => $isOffDay,
         'shift_id'             => $shiftId,
         'shift_name'           => $shiftName,
+        'shift_code'           => $shiftCode,
         'shift_type'           => $shiftType,
         'is_security'          => $isSecurity,
         'tipe_shift'           => $tipeShift,

@@ -67,8 +67,21 @@ if (empty($user['office_id'])) {
     }
 }
 
-// Jika sedang Clock Out, acuan tanggal kantor diambil dari tanggal Clock In
+// Jika sedang Clock Out, acuan tanggal kantor diambil dari tanggal Clock In.
+// Jika Clock In baru pada dini hari dan ada shift malam/24 jam kemarin yang masih berjalan, gunakan tanggal kemarin.
 $shiftDate = $attendance ? $attendance['date'] : $today;
+if (!$attendance) {
+    $yesterday = date('Y-m-d', strtotime($today . ' -1 day'));
+    $yesterdaySchedule = getUserScheduleRecord($pdo, $user['user_id'], $yesterday);
+    if ($yesterdaySchedule && !empty($yesterdaySchedule['is_overnight']) && !empty($yesterdaySchedule['clock_in_target']) && !empty($yesterdaySchedule['clock_out_target'])) {
+        $yStartTs = strtotime("$yesterday " . $yesterdaySchedule['clock_in_target']);
+        $yEndTs   = strtotime("$yesterday " . $yesterdaySchedule['clock_out_target'] . " +1 day");
+        $nowTs    = strtotime($currentTime);
+        if ($nowTs >= ($yStartTs - 1800) && $nowTs <= $yEndTs) {
+            $shiftDate = $yesterday;
+        }
+    }
+}
 $office = getUserOffice($pdo, $user['user_id'], $user['office_id'] ?? null, $shiftDate);
 
 if ($office && !empty($office['polygon_coordinates'])) {

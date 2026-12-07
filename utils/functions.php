@@ -674,9 +674,99 @@ function normalizeShiftTime($timeStr)
 }
 
 /**
- * Menormalisasi record gabungan dari master_shift_user dan master_shift.
+ * Menghitung jadwal rotasi harian untuk shift_type 2 (4 masuk - 2 libur: P1,P1,M1,M1,OFF,OFF)
+ * dan shift_type 3 (piket 24 jam, 1 masuk - 2 libur: P3,OFF,OFF) berdasarkan shift_mulai & shift_team.
  */
-function normalizeMasterShiftRecord($row, $date)
+function calculateRotatingShiftForDate(array $row, $date)
+{
+    $shiftType = trim((string)($row['shift_type'] ?? ''));
+    if ($shiftType !== '2' && $shiftType !== '3') {
+        return null;
+    }
+
+    $shiftMulai = trim((string)($row['shift_mulai'] ?? ''));
+    if ($shiftMulai === '' || $shiftMulai === '0000-00-00') {
+        $shiftMulai = trim((string)($row['shiftuser_dari'] ?? ''));
+    }
+    if ($shiftMulai === '' || $shiftMulai === '0000-00-00') {
+        return null;
+    }
+
+    $startDt  = DateTime::createFromFormat('!Y-m-d', substr($shiftMulai, 0, 10));
+    $targetDt = DateTime::createFromFormat('!Y-m-d', substr((string)$date, 0, 10));
+    if (!$startDt || !$targetDt) {
+        return null;
+    }
+
+    $diffDays = (int)$startDt->diff($targetDt)->format('%r%a');
+    $team = isset($row['shift_team']) && is_numeric($row['shift_team']) ? max(1, (int)$row['shift_team']) : 1;
+
+    if ($shiftType === '2') {
+        // Siklus 6 hari: 2 Pagi (P1) -> 2 Malam (M1) -> 2 Libur (OFF), offset +2 hari per regu
+        $pattern = ['P1', 'P1', 'M1', 'M1', 'OFF', 'OFF'];
+        $cycleLen = 6;
+        $idx = (($diffDays + (($team - 1) * 2)) % $cycleLen + $cycleLen) % $cycleLen;
+        $code = $pattern[$idx];
+    } else {
+        // shift_type === '3': Siklus 3 hari: 1 Piket 24 Jam (P3) -> 2 Libur (OFF), geser -1 hari per regu
+        $pattern = ['P3', 'OFF', 'OFF'];
+        $cycleLen = 3;
+        $idx = (($diffDays - ($team - 1)) % $cycleLen + $cycleLen) % $cycleLen;
+        $code = $pattern[$idx];
+    }
+
+    if ($code === 'P1') {
+        return [
+            'shift_code'   => 'P1',
+            'is_off'       => false,
+            'tipe_shift'   => 'pagi',
+            'is_overnight' => false,
+            'jam_masuk'    => '07:00:00',
+            'jam_pulang'   => '19:00:00',
+            'label'        => 'Shift Pagi (P1)'
+        ];
+    }
+
+    if ($code === 'M1') {
+        return [
+            'shift_code'   => 'M1',
+            'is_off'       => false,
+            'tipe_shift'   => 'malam',
+            'is_overnight' => true,
+            'jam_masuk'    => '19:00:00',
+            'jam_pulang'   => '07:00:00',
+            'label'        => 'Shift Malam (M1)'
+        ];
+    }
+
+    if ($code === 'P3') {
+        return [
+            'shift_code'   => 'P3',
+            'is_off'       => false,
+            'tipe_shift'   => 'piket_24',
+            'is_overnight' => true,
+            'jam_masuk'    => '07:00:00',
+            'jam_pulang'   => '07:00:00',
+            'label'        => 'Piket 24 Jam (P3)'
+        ];
+    }
+
+    return [
+        'shift_code'   => 'OFF',
+        'is_off'       => true,
+        'tipe_shift'   => 'off',
+        'is_overnight' => false,
+        'jam_masuk'    => null,
+        'jam_pulang'   => null,
+        'label'        => 'Libur (OFF)'
+    ];
+}
+
+/**
+ * Menormalisasi record gabungan dari master_shift_user dan master_shift.
+ * Mengembalikan null pada hari OFF (libur rotasi) kecuali $includeOff = true.
+ */
+function normalizeMasterShiftRecord($row, $date, $includeOff = false)
 {
     if (!$row) {
         return null;
@@ -686,23 +776,41 @@ function normalizeMasterShiftRecord($row, $date)
     $jamPulang = normalizeShiftTime($row['shift_jam_pulang'] ?? null);
     $shiftName = trim((string)($row['shift_name'] ?? ''));
 
-    // Placeholder: Jika ke depannya rumus rotasi untuk shift_type 2 & 3 (saat jam masih 00:00:00)
-    // sudah ditentukan, perhitungannya dapat ditempatkan di sini.
-
+    $shiftCode = null;
+    $isOff = false;
     $tipeShift = null;
     $isOvernight = false;
 
-    if ($jamMasuk !== null && $jamPulang !== null) {
-        if ($jamPulang < $jamMasuk || (int)substr($jamMasuk, 0, 2) >= 18 || stripos($shiftName, 'malam') !== false) {
+    // Jika jam di master_shift masih 00:00:00 dan shift_type 2 atau 3, hitung dari rumus rotasi
+    if ($jamMasuk === null && $jamPulang === null) {
+        $rotation = calculateRotatingShiftForDate($row, $date);
+        if ($rotation !== null) {
+            $shiftCode   = $rotation['shift_code'];
+            $isOff       = $rotation['is_off'];
+            $tipeShift   = $rotation['tipe_shift'];
+            $isOvernight = $rotation['is_overnight'];
+            $jamMasuk    = $rotation['jam_masuk'];
+            $jamPulang   = $rotation['jam_pulang'];
+
+            if ($isOff && !$includeOff) {
+                return null;
+            }
+        }
+    }
+
+    if ($tipeShift === null) {
+        if ($jamMasuk !== null && $jamPulang !== null) {
+            if ($jamPulang <= $jamMasuk || (int)substr($jamMasuk, 0, 2) >= 18 || stripos($shiftName, 'malam') !== false) {
+                $tipeShift = 'malam';
+                $isOvernight = true;
+            } else {
+                $tipeShift = 'pagi';
+                $isOvernight = false;
+            }
+        } elseif (stripos($shiftName, 'malam') !== false) {
             $tipeShift = 'malam';
             $isOvernight = true;
-        } else {
-            $tipeShift = 'pagi';
-            $isOvernight = false;
         }
-    } elseif (stripos($shiftName, 'malam') !== false) {
-        $tipeShift = 'malam';
-        $isOvernight = true;
     }
 
     return [
@@ -711,6 +819,8 @@ function normalizeMasterShiftRecord($row, $date)
         'user_id'           => $row['user_id'] ?? null,
         'shift_id'          => $row['shift_id'] ?? null,
         'shift_name'        => $shiftName !== '' ? $shiftName : null,
+        'shift_code'        => $shiftCode,
+        'is_off'            => $isOff,
         'shift_type'        => $row['shift_type'] ?? null,
         'shift_group'       => $row['shift_group'] ?? null,
         'shift_team'        => $row['shift_team'] ?? null,
@@ -724,8 +834,8 @@ function normalizeMasterShiftRecord($row, $date)
         'tanggal_shift'     => $date,
         'tipe_shift'        => $tipeShift,
         'is_overnight'      => $isOvernight,
-        'shift_jam_masuk'   => $row['shift_jam_masuk'] ?? null,
-        'shift_jam_pulang'  => $row['shift_jam_pulang'] ?? null,
+        'shift_jam_masuk'   => $jamMasuk ?? ($row['shift_jam_masuk'] ?? null),
+        'shift_jam_pulang'  => $jamPulang ?? ($row['shift_jam_pulang'] ?? null),
         'jam_masuk'         => $jamMasuk,
         'jam_pulang'        => $jamPulang,
         'clock_in_target'   => $jamMasuk,
@@ -734,9 +844,10 @@ function normalizeMasterShiftRecord($row, $date)
 }
 
 /**
- * Mengambil record data shift karyawan dari tabel master_shift_user dan master_shift
+ * Mengambil record data shift karyawan dari tabel master_shift_user dan master_shift.
+ * Set $includeOff = true jika ingin mengetahui status hari libur rotasi ('OFF').
  */
-function getUserScheduleRecord($pdo, $userId, $date = null)
+function getUserScheduleRecord($pdo, $userId, $date = null, $includeOff = false)
 {
     if (!$date) {
         $date = date('Y-m-d');
@@ -764,56 +875,703 @@ function getUserScheduleRecord($pdo, $userId, $date = null)
             FROM master_shift_user msu
             INNER JOIN master_shift ms ON msu.shift_id = ms.shift_id
             WHERE msu.user_id = ?
-              AND msu.shiftuser_active = '1'
+              AND (msu.shiftuser_active = '1' OR msu.shiftuser_active = '' OR msu.shiftuser_active IS NULL)
               AND ms.shift_active = '1'
               AND (msu.shiftuser_dari IS NULL OR msu.shiftuser_dari <= ?)
               AND (msu.shiftuser_sampai IS NULL OR msu.shiftuser_sampai >= ?)
-            ORDER BY msu.shiftuser_dari DESC, msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
+            ORDER BY (msu.shiftuser_active = '1') DESC, msu.shiftuser_dari DESC, msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
             LIMIT 1
         ");
         $stmt->execute([$userId, $date, $date]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if (!$row) {
-            $fallbackStmt = $pdo->prepare("
-                SELECT 
-                    msu.shiftuser_id,
-                    msu.user_id,
-                    msu.shift_id,
-                    msu.shiftuser_dari,
-                    msu.shiftuser_sampai,
-                    msu.shiftuser_active,
-                    msu.shiftuser_createddate,
-                    ms.shift_name,
-                    ms.shift_jam_masuk,
-                    ms.shift_jam_pulang,
-                    ms.shift_type,
-                    ms.shift_group,
-                    ms.shift_team,
-                    ms.shift_mulai,
-                    ms.shift_toleransi,
-                    ms.shift_active
-                FROM master_shift_user msu
-                INNER JOIN master_shift ms ON msu.shift_id = ms.shift_id
-                WHERE msu.user_id = ?
-                  AND msu.shiftuser_active = '1'
-                  AND ms.shift_active = '1'
-                  AND (msu.shiftuser_sampai IS NULL OR msu.shiftuser_sampai >= ?)
-                ORDER BY msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
-                LIMIT 1
-            ");
-            $fallbackStmt->execute([$userId, $date]);
-            $row = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
-        }
-
         if ($row) {
-            return normalizeMasterShiftRecord($row, $date);
+            return normalizeMasterShiftRecord($row, $date, $includeOff);
         }
     } catch (PDOException $e) {
         return null;
     }
 
     return null;
+}
+
+/**
+ * Mengambil seluruh jadwal shift aktif milik user dalam rentang tanggal tertentu (1 query batch).
+ */
+function getUserShiftAssignmentsForRange($pdo, $userId, $startDate, $endDate)
+{
+    try {
+        $stmt = $pdo->prepare("
+            SELECT 
+                msu.shiftuser_id,
+                msu.user_id,
+                msu.shift_id,
+                msu.shiftuser_dari,
+                msu.shiftuser_sampai,
+                msu.shiftuser_active,
+                msu.shiftuser_createddate,
+                ms.shift_name,
+                ms.shift_jam_masuk,
+                ms.shift_jam_pulang,
+                ms.shift_type,
+                ms.shift_group,
+                ms.shift_team,
+                ms.shift_mulai,
+                ms.shift_toleransi,
+                ms.shift_active
+            FROM master_shift_user msu
+            INNER JOIN master_shift ms ON msu.shift_id = ms.shift_id
+            WHERE msu.user_id = ?
+              AND (msu.shiftuser_active = '1' OR msu.shiftuser_active = '' OR msu.shiftuser_active IS NULL)
+              AND ms.shift_active = '1'
+              AND (msu.shiftuser_dari IS NULL OR msu.shiftuser_dari <= ?)
+              AND (msu.shiftuser_sampai IS NULL OR msu.shiftuser_sampai >= ?)
+            ORDER BY (msu.shiftuser_active = '1') DESC, msu.shiftuser_dari DESC, msu.shiftuser_createddate DESC, msu.shiftuser_id DESC
+        ");
+        $stmt->execute([$userId, $endDate, $startDate]);
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    } catch (PDOException $e) {
+        return [];
+    }
+}
+
+/**
+ * Mencocokkan assignment shift prioritas tertinggi untuk tanggal tertentu dari hasil batch query.
+ */
+function resolveShiftAssignmentForDate(array $shiftAssignments, $date)
+{
+    foreach ($shiftAssignments as $assignment) {
+        $dari = $assignment['shiftuser_dari'] ?? null;
+        $sampai = $assignment['shiftuser_sampai'] ?? null;
+        if (($dari === null || $dari === '' || $dari <= $date) && ($sampai === null || $sampai === '' || $sampai >= $date)) {
+            return normalizeMasterShiftRecord($assignment, $date);
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Mengevaluasi keterlambatan clock-in terhadap jadwal shift (beserta toleransi) atau batas default.
+ */
+function evaluateAttendanceLateness(array $row, $scheduleRecord = null, $defaultClockInTarget = '07:30:00')
+{
+    $shiftClockIn = $scheduleRecord
+        ? normalizeShiftTime(
+            $scheduleRecord['clock_in_target']
+            ?? $scheduleRecord['shift_jam_masuk']
+            ?? $scheduleRecord['jam_masuk']
+            ?? null
+        )
+        : null;
+
+    $hasValidShiftTarget = ($shiftClockIn !== null);
+    $clockInTarget = $hasValidShiftTarget
+        ? $shiftClockIn
+        : (normalizeShiftTime($defaultClockInTarget) ?? '07:30:00');
+    $toleranceMinutes = $hasValidShiftTarget
+        ? max(0, (int)($scheduleRecord['shift_toleransi'] ?? 0))
+        : 0;
+
+    $date = !empty($row['date']) ? (string)$row['date'] : date('Y-m-d');
+    $rawClockIn = isset($row['clock_in_time']) ? trim((string)$row['clock_in_time']) : '';
+
+    if ($rawClockIn === '') {
+        return [
+            'is_late'            => false,
+            'late_minutes'       => 0,
+            'clock_in_target'    => $clockInTarget,
+            'tolerance_minutes'  => $toleranceMinutes,
+            'late_threshold'     => null,
+            'punctuality_status' => 'unknown'
+        ];
+    }
+
+    $clockInStr = (strpos($rawClockIn, ' ') === false && strpos($rawClockIn, '-') === false)
+        ? ($date . ' ' . $rawClockIn)
+        : $rawClockIn;
+    $clockInTs = strtotime($clockInStr);
+
+    if ($clockInTs === false) {
+        return [
+            'is_late'            => false,
+            'late_minutes'       => 0,
+            'clock_in_target'    => $clockInTarget,
+            'tolerance_minutes'  => $toleranceMinutes,
+            'late_threshold'     => null,
+            'punctuality_status' => 'unknown'
+        ];
+    }
+
+    $targetTs = strtotime("$date $clockInTarget");
+    $thresholdTs = $targetTs + ($toleranceMinutes * 60);
+    $diffSeconds = $clockInTs - $thresholdTs;
+    $isLate = ($diffSeconds > 0);
+    $lateMinutes = $isLate ? (int)ceil($diffSeconds / 60) : 0;
+
+    return [
+        'is_late'            => $isLate,
+        'late_minutes'       => $lateMinutes,
+        'clock_in_target'    => $clockInTarget,
+        'tolerance_minutes'  => $toleranceMinutes,
+        'late_threshold'     => date('H:i:s', $thresholdTs),
+        'punctuality_status' => $isLate ? 'late' : 'on_time'
+    ];
+}
+
+/**
+ * Mengambil daftar tanggal libur (YYYY-MM-DD => true) dalam rentang half-open [startDate, nextMonthStart).
+ */
+function getHolidayDatesForRange($pdo, $startDate, $nextMonthStart)
+{
+    try {
+        $stmt = $pdo->prepare("
+            SELECT date
+            FROM absensi_holidays
+            WHERE date >= ?
+              AND date < ?
+        ");
+        $stmt->execute([$startDate, $nextMonthStart]);
+        $dates = [];
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            if (!empty($row['date'])) {
+                $dates[(string)$row['date']] = true;
+            }
+        }
+        return $dates;
+    } catch (PDOException $e) {
+        return [];
+    }
+}
+
+/**
+ * Menghitung jumlah hari tidak hadir (absent) pada periode berjalan hingga kemarin (atau akhir bulan lampau).
+ */
+function calculateAbsentDaysCount(
+    $periodStart,
+    $periodEnd,
+    array $presentDatesSet,
+    array $holidayDatesSet = [],
+    array $shiftAssignments = [],
+    $isSecurity = false,
+    $referenceDate = null
+) {
+    $today = $referenceDate ?? date('Y-m-d');
+    $cutoffDate = ($periodEnd >= $today)
+        ? date('Y-m-d', strtotime($today . ' -1 day'))
+        : $periodEnd;
+
+    if ($cutoffDate < $periodStart) {
+        return 0;
+    }
+
+    $totalAbsent = 0;
+    $cursorTs = strtotime($periodStart);
+    $endTs = strtotime($cutoffDate);
+
+    while ($cursorTs !== false && $endTs !== false && $cursorTs <= $endTs) {
+        $d = date('Y-m-d', $cursorTs);
+        $cursorTs = strtotime($d . ' +1 day');
+
+        if (isset($presentDatesSet[$d]) || isset($holidayDatesSet[$d])) {
+            continue;
+        }
+
+        $dayOfWeek = (int)date('N', strtotime($d));
+        if (!$isSecurity) {
+            if ($dayOfWeek >= 6) {
+                continue;
+            }
+        } else {
+            if (!empty($shiftAssignments)) {
+                if (resolveShiftAssignmentForDate($shiftAssignments, $d) === null) {
+                    continue;
+                }
+            } elseif ($dayOfWeek >= 6) {
+                continue;
+            }
+        }
+
+        $totalAbsent++;
+    }
+
+    return (int)$totalAbsent;
+}
+
+/**
+ * Menyusun payload response history absensi beserta objek summary keterlambatan & ketidakhadiran.
+ */
+function buildAttendanceHistoryPayload($pdo, array $user, $month, $year, array $options = [])
+{
+    $month = (int)$month;
+    if ($month < 1 || $month > 12) {
+        $month = (int)date('m');
+    }
+    $year = (int)$year;
+    if ($year <= 0) {
+        $year = (int)date('Y');
+    }
+
+    $periodStart = sprintf('%04d-%02d-01', $year, $month);
+    $nextMonthStart = date('Y-m-d', strtotime($periodStart . ' +1 month'));
+    $periodEnd = date('Y-m-d', strtotime($nextMonthStart . ' -1 day'));
+
+    $defaultClockInTarget = $options['default_clock_in_target'] ?? '07:30:00';
+    $baseRootUrl = isset($options['base_root_url']) ? rtrim((string)$options['base_root_url'], '/') : '';
+    $referenceDate = $options['reference_date'] ?? null;
+
+    $stmt = $pdo->prepare("
+        SELECT 
+            a.id, 
+            a.date, 
+            a.clock_in_time, 
+            a.clock_out_time, 
+            a.location_type as status
+        FROM absensi_attendances a
+        WHERE a.user_id = ? 
+        AND a.is_confirmed = 1
+        AND a.date >= ? 
+        AND a.date < ? 
+        ORDER BY a.date DESC, a.clock_in_time DESC
+    ");
+    $stmt->execute([$user['user_id'], $periodStart, $nextMonthStart]);
+    $rawHistory = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $formattedHistory = [];
+    $daysId = [
+        'Sunday' => 'Minggu', 'Monday' => 'Senin', 'Tuesday' => 'Selasa',
+        'Wednesday' => 'Rabu', 'Thursday' => 'Kamis', 'Friday' => 'Jumat', 'Saturday' => 'Sabtu'
+    ];
+
+    $isSecurity = isSecurityUser($user);
+    $patrolByAttendance = [];
+    $patrolByDate = [];
+    $formattedPatrolLogs = [];
+
+    if ($isSecurity) {
+        try {
+            $patrolStmt = $pdo->prepare("
+                SELECT 
+                    id,
+                    attendance_id,
+                    created_at,
+                    latitude,
+                    longitude,
+                    note,
+                    image_path
+                FROM absensi_security_logs
+                WHERE user_id = ?
+                  AND created_at >= ?
+                  AND created_at < ?
+                ORDER BY created_at DESC, id DESC
+            ");
+            $patrolStmt->execute([$user['user_id'], $periodStart . ' 00:00:00', $nextMonthStart . ' 00:00:00']);
+            $rawPatrols = $patrolStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            foreach ($rawPatrols as $pRow) {
+                $createdAt = $pRow['created_at'];
+                $ts = $createdAt ? strtotime($createdAt) : false;
+                $tglPatrol = $ts ? date('Y-m-d', $ts) : '-';
+                $jamPatrol = $ts ? date('H:i', $ts) : '-';
+                $jamLengkap = $ts ? date('H:i:s', $ts) : '-';
+                $dayEn = $ts ? date('l', $ts) : '';
+                $hariPatrol = $daysId[$dayEn] ?? $dayEn;
+
+                $imgPath = $pRow['image_path'] ?? null;
+                $imgUrl = null;
+                if ($imgPath) {
+                    $cleanPath = '/' . ltrim($imgPath, './\\');
+                    $imgUrl = $baseRootUrl . $cleanPath;
+                }
+
+                $pItem = [
+                    'id'            => (int)$pRow['id'],
+                    'attendance_id' => $pRow['attendance_id'] ? (int)$pRow['attendance_id'] : null,
+                    'created_at'    => $createdAt,
+                    'tanggal'       => $tglPatrol,
+                    'hari'          => $hariPatrol,
+                    'jam'           => $jamPatrol,
+                    'jam_lengkap'   => $jamLengkap,
+                    'latitude'      => $pRow['latitude'],
+                    'longitude'     => $pRow['longitude'],
+                    'note'          => (!empty($pRow['note'])) ? $pRow['note'] : 'Patroli Rutin',
+                    'image_path'    => $imgPath,
+                    'image_url'     => $imgUrl
+                ];
+
+                $formattedPatrolLogs[] = $pItem;
+
+                if (!empty($pRow['attendance_id'])) {
+                    $attId = (int)$pRow['attendance_id'];
+                    if (!isset($patrolByAttendance[$attId])) {
+                        $patrolByAttendance[$attId] = [];
+                    }
+                    $patrolByAttendance[$attId][] = $pItem;
+                }
+
+                if ($tglPatrol !== '-') {
+                    if (!isset($patrolByDate[$tglPatrol])) {
+                        $patrolByDate[$tglPatrol] = [];
+                    }
+                    $patrolByDate[$tglPatrol][] = $pItem;
+                }
+            }
+        } catch (Exception $e) {
+            // Abaikan jika tabel absensi_security_logs belum tersedia
+        }
+    }
+
+    $shiftAssignments = (!empty($rawHistory) || $isSecurity)
+        ? getUserShiftAssignmentsForRange($pdo, $user['user_id'], $periodStart, $periodEnd)
+        : [];
+    $holidayDatesSet = getHolidayDatesForRange($pdo, $periodStart, $nextMonthStart);
+    $scheduleByDate = [];
+    $presentDatesSet = [];
+
+    $totalLate = 0;
+    $totalOnTime = 0;
+    $totalKdk = 0;
+    $totalKdm = 0;
+    $totalLateKdk = 0;
+    $totalLateKdm = 0;
+
+    foreach ($rawHistory as $row) {
+        $rowDate = $row['date'];
+        $presentDatesSet[$rowDate] = true;
+
+        if (!array_key_exists($rowDate, $scheduleByDate)) {
+            $scheduleByDate[$rowDate] = resolveShiftAssignmentForDate($shiftAssignments, $rowDate);
+        }
+
+        $lateness = evaluateAttendanceLateness($row, $scheduleByDate[$rowDate], $defaultClockInTarget);
+        $isKdm = (strtoupper((string)($row['status'] ?? '')) === 'KDM');
+        if ($isKdm) {
+            $totalKdm++;
+        } else {
+            $totalKdk++;
+        }
+
+        if ($lateness['is_late']) {
+            $totalLate++;
+            if ($isKdm) {
+                $totalLateKdm++;
+            } else {
+                $totalLateKdk++;
+            }
+        } elseif ($lateness['punctuality_status'] === 'on_time') {
+            $totalOnTime++;
+        }
+
+        $jamMasukRaw = $row['clock_in_time'];
+        $jamMasukDisplay = $jamMasukRaw ? date('H:i', strtotime($jamMasukRaw)) : '-';
+        $jamKeluarDisplay = $row['clock_out_time'] ? date('H:i', strtotime($row['clock_out_time'])) : '-';
+
+        $dayEnglish = date('l', strtotime($rowDate));
+        $hariIndo = $daysId[$dayEnglish] ?? $dayEnglish;
+
+        $attId = (int)$row['id'];
+        $logsForRow = $isSecurity ? ($patrolByAttendance[$attId] ?? ($patrolByDate[$rowDate] ?? [])) : [];
+
+        $formattedHistory[] = [
+            'id'                 => $row['id'],
+            'tanggal'            => $rowDate,
+            'hari'               => $hariIndo,
+            'status'             => $row['status'],
+            'jam_masuk'          => $jamMasukDisplay,
+            'jam_keluar'         => $jamKeluarDisplay,
+            'patrol_count'       => count($logsForRow),
+            'patrol_logs'        => $logsForRow,
+            'is_late'            => $lateness['is_late'],
+            'late_minutes'       => $lateness['late_minutes'],
+            'clock_in_target'    => $lateness['clock_in_target'],
+            'late_threshold'     => $lateness['late_threshold'],
+            'punctuality_status' => $lateness['punctuality_status']
+        ];
+    }
+
+    $totalAbsent = calculateAbsentDaysCount(
+        $periodStart,
+        $periodEnd,
+        $presentDatesSet,
+        $holidayDatesSet,
+        $shiftAssignments,
+        $isSecurity,
+        $referenceDate
+    );
+
+    return [
+        'is_security' => $isSecurity,
+        'history'     => $formattedHistory,
+        'patrol_logs' => $formattedPatrolLogs,
+        'summary'     => [
+            'month'          => $month,
+            'year'           => $year,
+            'total_records'  => count($formattedHistory),
+            'total_late'     => $totalLate,
+            'total_on_time'  => $totalOnTime,
+            'total_absent'   => $totalAbsent,
+            'total_kdk'      => $totalKdk,
+            'total_kdm'      => $totalKdm,
+            'total_late_kdk' => $totalLateKdk,
+            'total_late_kdm' => $totalLateKdm
+        ]
+    ];
+}
+
+/**
+ * Mengambil daftar nama kolom tabel secara portabel (MySQL & SQLite).
+ */
+function getTableColumnNames($pdo, $tableName)
+{
+    if (!preg_match('/^[A-Za-z0-9_]+$/', (string)$tableName)) {
+        return [];
+    }
+
+    try {
+        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'sqlite') {
+            $stmt = $pdo->query("PRAGMA table_info($tableName)");
+            $cols = [];
+            if ($stmt) {
+                while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                    if (isset($row['name'])) {
+                        $cols[] = (string)$row['name'];
+                    }
+                }
+            }
+            return $cols;
+        }
+
+        $stmt = $pdo->query("SHOW COLUMNS FROM $tableName");
+        return $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : [];
+    } catch (Exception $e) {
+        return [];
+    }
+}
+
+/**
+ * Menentukan apakah waktu saat ini berada di dalam jendela shift dinas keamanan untuk patroli.
+ * Mendukung jadwal eksplisit dari master_shift (termasuk shift malam lintas hari) serta
+ * fallback berbasis waktu Clock In aktual ketika jam di master_shift masih 00:00:00 (shift_type 2 & 3).
+ */
+function resolvePatrolShiftWindow($pdo, $userId, array $attendance, $nowTs = null)
+{
+    $nowTs = $nowTs ?? time();
+    $today = date('Y-m-d', $nowTs);
+    $yesterday = date('Y-m-d', strtotime($today . ' -1 day'));
+    $activeShiftDate = !empty($attendance['date']) ? (string)$attendance['date'] : $today;
+
+    $candidateDates = array_values(array_unique([$activeShiftDate, $yesterday, $today]));
+    $shifts = [];
+
+    foreach ($candidateDates as $cDate) {
+        $sRec = getUserScheduleRecord($pdo, $userId, $cDate);
+        if ($sRec) {
+            $shifts[] = $sRec;
+        }
+    }
+
+    $hasDefinedShiftHours = false;
+
+    foreach ($shifts as $shift) {
+        $shiftDate = $shift['schedule_date'] ?? $activeShiftDate;
+        $tipeShift = strtolower(trim((string)($shift['tipe_shift'] ?? '')));
+        $jamMasuk  = normalizeShiftTime($shift['clock_in_target'] ?? $shift['shift_jam_masuk'] ?? null);
+        $jamPulang = normalizeShiftTime($shift['clock_out_target'] ?? $shift['shift_jam_pulang'] ?? null);
+
+        // Jika jam_masuk atau jam_pulang di master_shift masih 00:00:00 (mis. shift_type 2 & 3), lewati ke fallback
+        if (!$jamMasuk || !$jamPulang) {
+            continue;
+        }
+
+        $hasDefinedShiftHours = true;
+        $startTs = strtotime("$shiftDate $jamMasuk");
+        $endTs   = strtotime("$shiftDate $jamPulang");
+
+        if ($startTs === false || $endTs === false) {
+            continue;
+        }
+
+        // Shift malam lintas hari (contoh: 19:00 -> 07:00 keesokan harinya)
+        $isOvernight = ($tipeShift === 'malam' || !empty($shift['is_overnight']) || $endTs <= $startTs);
+        if ($isOvernight) {
+            $endTs = strtotime("$shiftDate $jamPulang +1 day");
+        }
+
+        // Toleransi 30 menit sebelum jam masuk shift, dan ditutup tepat saat jam pulang shift berakhir
+        $batasBukaTs  = $startTs - (30 * 60);
+        $batasTutupTs = $endTs;
+
+        if ($nowTs >= $batasBukaTs && $nowTs <= $batasTutupTs) {
+            return [
+                'is_within_shift'  => true,
+                'source'           => 'master_shift',
+                'active_shift_date'=> $shiftDate,
+                'tipe_shift'       => $isOvernight ? 'malam' : ($tipeShift ?: 'pagi'),
+                'is_overnight'     => $isOvernight,
+                'window_start_ts'  => $batasBukaTs,
+                'window_end_ts'    => $batasTutupTs,
+                'shift_start_ts'   => $startTs,
+                'shift_end_ts'     => $endTs,
+                'matched_shift'    => $shift
+            ];
+        }
+    }
+
+    if (!$hasDefinedShiftHours) {
+        // Fallback ketika jam pada master_shift masih 00:00:00 atau belum ada assignment:
+        // Tentukan jendela shift definitif keamanan (Pagi 07:00-19:00, Malam 19:00-07:00) dari waktu Clock In aktual.
+        $clockInTs = !empty($attendance['clock_in_time']) ? strtotime((string)$attendance['clock_in_time']) : $nowTs;
+        if ($clockInTs === false) {
+            $clockInTs = $nowTs;
+        }
+
+        $clockInDate = date('Y-m-d', $clockInTs);
+        $clockInMinutes = ((int)date('H', $clockInTs) * 60) + (int)date('i', $clockInTs);
+
+        if ($clockInMinutes >= (6 * 60 + 30) && $clockInMinutes < (18 * 60 + 30)) {
+            // Clock In 06:30 s/d 18:29 -> Shift Pagi (07:00 - 19:00) pada tanggal Clock In
+            $shiftDate   = $clockInDate;
+            $tipeShift   = 'pagi';
+            $isOvernight = false;
+            $startTs     = strtotime("$shiftDate 07:00:00");
+            $endTs       = strtotime("$shiftDate 19:00:00");
+        } elseif ($clockInMinutes >= (18 * 60 + 30)) {
+            // Clock In 18:30 s/d 23:59 -> Shift Malam (19:00 hari ini - 07:00 besok)
+            $shiftDate   = $clockInDate;
+            $tipeShift   = 'malam';
+            $isOvernight = true;
+            $startTs     = strtotime("$shiftDate 19:00:00");
+            $endTs       = strtotime("$shiftDate 07:00:00 +1 day");
+        } else {
+            // Clock In 00:00 s/d 06:29 (lewat tengah malam) -> Shift Malam yang dimulai kemarin 19:00 s/d hari ini 07:00
+            $shiftDate   = date('Y-m-d', strtotime($clockInDate . ' -1 day'));
+            $tipeShift   = 'malam';
+            $isOvernight = true;
+            $startTs     = strtotime("$shiftDate 19:00:00");
+            $endTs       = strtotime("$clockInDate 07:00:00");
+        }
+
+        $batasBukaTs  = $startTs - (30 * 60);
+        $batasTutupTs = $endTs;
+
+        return [
+            'is_within_shift'   => ($nowTs >= $batasBukaTs && $nowTs <= $batasTutupTs),
+            'source'            => 'clock_in_fallback',
+            'active_shift_date' => $shiftDate,
+            'tipe_shift'        => $tipeShift,
+            'is_overnight'      => $isOvernight,
+            'window_start_ts'   => $batasBukaTs,
+            'window_end_ts'     => $batasTutupTs,
+            'shift_start_ts'    => $startTs,
+            'shift_end_ts'      => $endTs,
+            'matched_shift'     => null
+        ];
+    }
+
+    return [
+        'is_within_shift'   => false,
+        'source'            => 'master_shift',
+        'active_shift_date' => $activeShiftDate,
+        'tipe_shift'        => null,
+        'is_overnight'      => false,
+        'window_start_ts'   => null,
+        'window_end_ts'     => null,
+        'shift_start_ts'    => null,
+        'shift_end_ts'      => null,
+        'matched_shift'     => null
+    ];
+}
+
+/**
+ * Mengecek aturan jeda (cooldown) pengiriman laporan patroli untuk mencegah duplikasi.
+ */
+function checkPatrolCooldown($pdo, $userId, $nowTs = null, $cooldownMinutes = 45)
+{
+    $nowTs = $nowTs ?? time();
+
+    $logStmt = $pdo->prepare("SELECT created_at FROM absensi_security_logs WHERE user_id = ? ORDER BY id DESC LIMIT 1");
+    $logStmt->execute([$userId]);
+    $lastLog = $logStmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($lastLog && !empty($lastLog['created_at'])) {
+        $lastTime = strtotime($lastLog['created_at']);
+        if ($lastTime !== false) {
+            $elapsedMinutes = ($nowTs - $lastTime) / 60;
+            if ($elapsedMinutes < $cooldownMinutes) {
+                $remainingMinutes = (int)ceil($cooldownMinutes - $elapsedMinutes);
+                return [
+                    'allowed'           => false,
+                    'remaining_minutes' => $remainingMinutes,
+                    'message'           => "Terlalu cepat! Patroli berikutnya bisa dilakukan dalam $remainingMinutes menit lagi."
+                ];
+            }
+        }
+    }
+
+    return [
+        'allowed'           => true,
+        'remaining_minutes' => 0,
+        'message'           => null
+    ];
+}
+
+/**
+ * Menyimpan log patroli keamanan beserta indikator mock-location dan timestamp pengiriman jika kolom tersedia.
+ */
+function persistPatrolLog($pdo, array $params)
+{
+    $createdAt = !empty($params['created_at']) ? (string)$params['created_at'] : date('Y-m-d H:i:s');
+    $isMockLocation = !empty($params['is_mock_location']) ? 1 : 0;
+
+    $submittedAt = $createdAt;
+    if (!empty($params['submitted_at'])) {
+        $parsedSubmittedTs = strtotime((string)$params['submitted_at']);
+        if ($parsedSubmittedTs !== false) {
+            $submittedAt = date('Y-m-d H:i:s', $parsedSubmittedTs);
+        }
+    }
+
+    $note = (isset($params['note']) && trim((string)$params['note']) !== '')
+        ? (string)$params['note']
+        : 'Patroli Rutin';
+    $imagePath = $params['image_path'] ?? null;
+
+    $columns = ['user_id', 'attendance_id', 'created_at', 'latitude', 'longitude', 'note', 'image_path'];
+    $values = [
+        $params['user_id'],
+        $params['attendance_id'],
+        $createdAt,
+        $params['latitude'],
+        $params['longitude'],
+        $note,
+        $imagePath
+    ];
+
+    $tableCols = getTableColumnNames($pdo, 'absensi_security_logs');
+    if (in_array('is_mock_location', $tableCols, true)) {
+        $columns[] = 'is_mock_location';
+        $values[] = $isMockLocation;
+    }
+    if (in_array('submitted_at', $tableCols, true)) {
+        $columns[] = 'submitted_at';
+        $values[] = $submittedAt;
+    }
+
+    $placeholders = implode(', ', array_fill(0, count($columns), '?'));
+    $insertStmt = $pdo->prepare(
+        "INSERT INTO absensi_security_logs (" . implode(', ', $columns) . ") VALUES ($placeholders)"
+    );
+    $insertStmt->execute($values);
+
+    return [
+        'id'               => (int)$pdo->lastInsertId(),
+        'time'             => $createdAt,
+        'submitted_at'     => $submittedAt,
+        'is_mock_location' => (bool)$isMockLocation,
+        'note'             => $note,
+        'image_path'       => $imagePath
+    ];
 }
 
 function getUserOffice($pdo, $userId, $fallbackOfficeId = null, $date = null)
@@ -1013,7 +1771,8 @@ function isValidOvernightAttendance($pdo, $userId, array $attendance, $nowTs, $u
     }
 
     $hoursElapsed = ($nowTs - $clockInTs) / 3600;
-    if ($hoursElapsed < 0 || $hoursElapsed > 24) {
+    // Batas maksimal 30 jam untuk mendukung piket 24 jam (P3) + toleransi 6 jam Clock Out
+    if ($hoursElapsed < 0 || $hoursElapsed > 30) {
         return false;
     }
 
@@ -1130,8 +1889,8 @@ function getActiveAttendance($pdo, $userId, $currentTime = null, $user = null)
 
     $hoursElapsed = ($nowTs - $clockInTs) / 3600;
 
-    // Batas maksimal mutlak 24 jam
-    if ($hoursElapsed > 24) {
+    // Batas maksimal mutlak 30 jam (mendukung piket 24 jam P3 + toleransi 6 jam Clock Out)
+    if ($hoursElapsed > 30) {
         return null;
     }
 
@@ -1180,5 +1939,17 @@ function getRecentOvernightAttendance($pdo, $userId, $currentTime = null, $user 
     }
 
     return null;
+}
+
+require_once __DIR__ . '/announcement_helper.php';
+
+if (
+    PHP_SAPI !== 'cli' &&
+    !defined('SKIP_MAINTENANCE_GUARD') &&
+    isset($pdo) &&
+    $pdo instanceof PDO &&
+    strpos(str_replace('\\', '/', $_SERVER['SCRIPT_FILENAME'] ?? ''), '/api/') !== false
+) {
+    enforceMaintenanceModeIfActive($pdo);
 }
 ?>
