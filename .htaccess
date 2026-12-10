@@ -1,4 +1,16 @@
-<Files .env>
-    Order allow,deny
-    Deny from all
+Options -Indexes
+
+<Files ".env">
+    Require all denied
 </Files>
+
+<FilesMatch "^\.(env|git|htaccess|htpasswd)|.*\.(env|sql|log|bak|ini|sh|bat)$">
+    Require all denied
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^ index.php [QSA,L]
+</IfModule>
