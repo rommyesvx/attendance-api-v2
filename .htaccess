@@ -4,13 +4,49 @@ Options -Indexes
     Require all denied
 </Files>
 
-<FilesMatch "^\.(env|git|htaccess|htpasswd)|.*\.(env|sql|log|bak|ini|sh|bat)$">
+<FilesMatch "^\.(env|git|htaccess|htpasswd)|.*\.(env|sql|log|bak|ini|sh|bat|json|md)$">
     Require all denied
 </FilesMatch>
 
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+    Header always unset X-Powered-By
+</IfModule>
+
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteCond %{REQUEST_FILENAME} !-f
-    RewriteCond %{REQUEST_FILENAME} !-d
-    RewriteRule ^ index.php [QSA,L]
+
+    # Forward Authorization & custom security headers for CGI/FastCGI/PHP-FPM
+    RewriteCond %{HTTP:Authorization} ^(.*)
+    RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
+
+    RewriteCond %{HTTP:X-Api-Key} ^(.*)
+    RewriteRule .* - [E=HTTP_X_API_KEY:%1]
+
+    RewriteCond %{HTTP:X-Timestamp} ^(.*)
+    RewriteRule .* - [E=HTTP_X_TIMESTAMP:%1]
+
+    RewriteCond %{HTTP:X-Signature} ^(.*)
+    RewriteRule .* - [E=HTTP_X_SIGNATURE:%1]
+
+    RewriteCond %{HTTP:X-Dev-Secret} ^(.*)
+    RewriteRule .* - [E=HTTP_X_DEV_SECRET:%1]
+
+    # Block direct web access to internal directories
+    RewriteRule ^(config|utils|migrations|postman)(/|$) - [F,L,NC]
+
+    # Block PHP execution inside upload directories
+    RewriteRule ^(uploads|evidence)/.*\.(php|phtml|php3|php4|php5|phar)$ - [F,L,NC]
+
+    # Block direct browser navigation (address bar / HTML document requests) to API endpoints
+    RewriteCond %{REQUEST_URI} /api/ [NC]
+    RewriteCond %{HTTP:Sec-Fetch-Mode} ^navigate$ [NC,OR]
+    RewriteCond %{HTTP:Sec-Fetch-Dest} ^document$ [NC,OR]
+    RewriteCond %{HTTP:Accept} text/html [NC]
+    RewriteRule ^ - [F,L]
+
+    # Block root directory access
+    RewriteRule ^$ - [F,L]
 </IfModule>

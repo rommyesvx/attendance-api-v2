@@ -1,6 +1,10 @@
 <?php
 
-define('JWT_SECRET_KEY', 'AutentikasiAbsensiAPI2026!');
+require_once __DIR__ . '/security.php';
+
+if (!defined('JWT_SECRET_KEY')) {
+    define('JWT_SECRET_KEY', (string)getEnvValue('JWT_SECRET_KEY', 'AutentikasiAbsensiAPI2026!'));
+}
 
 /**
  * Mode Testing / Pilot untuk fitur Patrol & Register New Device.
@@ -1689,53 +1693,12 @@ function validateScheduleClockOutTime($pdo, $userId, $shiftDate, $currentTime = 
 }
 
 /**
- * Memvalidasi apakah pegawai yang memiliki jadwal di tabel master_shift mencoba clock in terlalu awal.
- * Batas toleransi paling awal adalah 30 menit sebelum jam masuk.
- * Mengembalikan array ['valid' => true] atau ['valid' => false, 'message' => '...']
+ * Memvalidasi jam masuk pegawai (kompatibilitas mundur).
+ * Saat ini absen masuk sebelum jam 07:00 / sebelum jam jadwal diizinkan tanpa batasan waktu awal.
+ * Mengembalikan array ['valid' => true].
  */
 function validateScheduleClockInTime($pdo, $userId, $shiftDate, $currentTime = null)
 {
-    if (!$currentTime) {
-        $currentTime = date('Y-m-d H:i:s');
-    }
-
-    $scheduleRecord = getUserScheduleRecord($pdo, $userId, $shiftDate);
-
-    // Jika pegawai TIDAK ada di tabel shift, diizinkan clock in kapan saja (bebas)
-    if (!$scheduleRecord) {
-        return ['valid' => true];
-    }
-
-    // Cari kolom target jam masuk dari master_shift
-    $clockInTarget = normalizeShiftTime(
-        $scheduleRecord['clock_in_target']
-        ?? $scheduleRecord['shift_jam_masuk']
-        ?? $scheduleRecord['jam_masuk']
-        ?? null
-    );
-
-    // Jika jam masuk masih 00:00:00 / belum diisi di master_shift, izinkan
-    if (!$clockInTarget) {
-        return ['valid' => true];
-    }
-
-    // Tentukan timestamp target jam masuk
-    $targetTimestamp = strtotime("$shiftDate $clockInTarget");
-
-    // Batas paling awal (30 menit sebelumnya)
-    $earliestAllowedTimestamp = $targetTimestamp - (30 * 60);
-
-    // Jika mencoba clock in sebelum batas paling awal (30 menit)
-    if (strtotime($currentTime) < $earliestAllowedTimestamp) {
-        $formattedTarget = date('H:i', strtotime($clockInTarget));
-        $formattedEarliest = date('H:i', $earliestAllowedTimestamp);
-        return [
-            'valid' => false,
-            'target_time' => $clockInTarget,
-            'message' => "Gagal Clock In! Belum waktunya absen masuk. Anda baru diizinkan absen mulai pukul {$formattedEarliest} (Jam masuk: {$formattedTarget})."
-        ];
-    }
-
     return ['valid' => true];
 }
 
