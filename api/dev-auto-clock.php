@@ -73,11 +73,38 @@ function getHeaderValueCaseInsensitive($headerName)
     return '';
 }
 
+function extractDevSecret()
+{
+    $secret = getHeaderValueCaseInsensitive('X-Dev-Secret');
+    if ($secret !== '') {
+        return $secret;
+    }
+
+    $auth = getHeaderValueCaseInsensitive('Authorization');
+    if ($auth !== '' && stripos($auth, 'Bearer ') === 0) {
+        return trim(substr($auth, 7));
+    }
+
+    $rawBody = file_get_contents('php://input');
+    if (is_string($rawBody) && $rawBody !== '') {
+        $json = json_decode($rawBody, true);
+        if (is_array($json) && !empty($json['secret'])) {
+            return trim((string) $json['secret']);
+        }
+    }
+
+    if (!empty($_POST['secret'])) {
+        return trim((string) $_POST['secret']);
+    }
+
+    return '';
+}
+
 $env = loadDevEnv(__DIR__ . '/../.env');
 
-// 1. Validasi Secret Key (kirim lewat Header X-Dev-Secret)
+// 1. Validasi Secret Key (Header X-Dev-Secret, Authorization Bearer, atau Body secret)
 $expectedSecret = '9803f5f70fd164b02165e9386b1ce1ffb16b2fc7d226f46fa01b84c6ee7a48df';
-$receivedSecret = getHeaderValueCaseInsensitive('X-Dev-Secret');
+$receivedSecret = extractDevSecret();
 
 if ($expectedSecret === '' || !hash_equals($expectedSecret, $receivedSecret)) {
     http_response_code(403);
