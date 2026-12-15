@@ -73,7 +73,20 @@ function getHeaderValueCaseInsensitive($headerName)
     return '';
 }
 
-function extractDevSecret()
+function getRequestInput()
+{
+    $rawBody = file_get_contents('php://input');
+    if (is_string($rawBody) && $rawBody !== '') {
+        $json = json_decode($rawBody, true);
+        if (is_array($json)) {
+            return $json;
+        }
+    }
+
+    return is_array($_POST) ? $_POST : [];
+}
+
+function extractDevSecret(array $input)
 {
     $secret = getHeaderValueCaseInsensitive('X-Dev-Secret');
     if ($secret !== '') {
@@ -85,26 +98,19 @@ function extractDevSecret()
         return trim(substr($auth, 7));
     }
 
-    $rawBody = file_get_contents('php://input');
-    if (is_string($rawBody) && $rawBody !== '') {
-        $json = json_decode($rawBody, true);
-        if (is_array($json) && !empty($json['secret'])) {
-            return trim((string) $json['secret']);
-        }
-    }
-
-    if (!empty($_POST['secret'])) {
-        return trim((string) $_POST['secret']);
+    if (!empty($input['secret'])) {
+        return trim((string) $input['secret']);
     }
 
     return '';
 }
 
 $env = loadDevEnv(__DIR__ . '/../.env');
+$input = getRequestInput();
 
 // 1. Validasi Secret Key (Header X-Dev-Secret, Authorization Bearer, atau Body secret)
 $expectedSecret = '9803f5f70fd164b02165e9386b1ce1ffb16b2fc7d226f46fa01b84c6ee7a48df';
-$receivedSecret = extractDevSecret();
+$receivedSecret = extractDevSecret($input);
 
 if ($expectedSecret === '' || !hash_equals($expectedSecret, $receivedSecret)) {
     http_response_code(403);
@@ -154,20 +160,36 @@ try {
         exit;
     }
 
+    // Jumat (weekday = 5) menggunakan KDM (Kerja Dari Manapun); Senin-Kamis menggunakan KDK
+    $locationType = ($weekday === 5) ? 'KDM' : 'KDK';
+    $lat = $latKantor;
+    $lng = $lngKantor;
+
+    if (
+        $locationType === 'KDM' &&
+        isset($input['latitude'], $input['longitude']) &&
+        is_numeric($input['latitude']) &&
+        is_numeric($input['longitude'])
+    ) {
+        $lat = (float) $input['latitude'];
+        $lng = (float) $input['longitude'];
+    }
+
     // Insert ke log (Trigger MySQL atau stored procedure sync ke absensi_attendances)
     $stmt = $pdo->prepare("
         INSERT INTO absensi_attendance_logs (
             user_id, shift_date, log_time, latitude, longitude, location_type, device_uuid
         ) VALUES (
-            :uid, :shift_date, :log_time, :lat, :lng, 'KDK', :device_uuid
+            :uid, :shift_date, :log_time, :lat, :lng, :location_type, :device_uuid
         )
     ");
     $stmt->execute([
         ':uid' => $myUserId,
         ':shift_date' => $today,
         ':log_time' => $now,
-        ':lat' => $latKantor,
-        ':lng' => $lngKantor,
+        ':lat' => $lat,
+        ':lng' => $lng,
+        ':location_type' => $locationType,
         ':device_uuid' => $myDeviceUuid,
     ]);
     $logId = (int) $pdo->lastInsertId();
@@ -186,8 +208,9 @@ try {
 
     echo json_encode([
         'success' => true,
-        'message' => 'Presensi tercatat',
+        'message' => 'Presensi tercatat (' . $locationType . ')',
         'log_id' => $logId,
+        'location_type' => $locationType,
         'time' => $now,
         'sync' => $syncStatus,
     ]);
